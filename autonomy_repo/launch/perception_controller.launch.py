@@ -41,6 +41,18 @@ def generate_launch_description():
                 executable="state_publisher.py",
                 package="asl_tb3_lib",
             ),
+            # decode the robot's compressed detector feed into a raw image for RViz.
+            # The robot's test_detector.launch.py compresses /detector_image to
+            # /detector_image/compressed ("raw" -> "compressed"); this does the reverse.
+            Node(
+                package="image_transport",
+                executable="republish",
+                arguments=["compressed", "raw"],
+                remappings=[
+                    ("in/compressed", "/detector_image/compressed"),
+                    ("out", "/detector_image_decompressed"),
+                ],
+            ),
             # student's heading controller node
             Node(
                 executable="perception_controller.py",
