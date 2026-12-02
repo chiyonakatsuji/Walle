@@ -267,13 +267,25 @@ class Navigator(BaseNavigator):
         super().__init__()
         self.kp = 2.0
         self.kpx = self.kpy = self.kdx = self.kdy = 2.0
-        self.V_PREV_THRESH = 1e-4
+        self.V_PREV_THRESH = 0.05   # speed floor; avoids a huge omega when starting from rest
         self.v_desired = 0.15
         self.spline_alpha = 0.005
         self.reset_tracking_history()
-        self.stop_until = 0.0
-        self.stop_cooldown_until = 0.0
-        self.create_subscription(Bool, "/detector_bool", self.detector_callback, 10)
+        # Pause / spin requests come from mission_manager.py, which decides
+        # when to stop (stop sign, pedestrian) and when to celebrate (reindeer).
+        self.paused = False
+        self.spinning = False
+        self.pause_started = None   # rclpy Time when the current pause began
+        self.resumed_at = None      # [s] when the last pause ended
+        # Straight start: on the first plan after launch, and on plans made during
+        # or just after a stop, begin with a straight run along the current heading
+        # (if it is clear) so the robot doesn't spin in place before moving.
+        self.first_plan_done = False
+        self.STRAIGHT_RUNS = (0.5, 0.3, 0.15)   # [m] run lengths to try, longest first
+        self.STRAIGHT_CHECK_STEP = 0.05         # [m] spacing of collision checks
+        self.RESTART_WINDOW = 1.0               # [s] after a stop that still counts as a restart
+        self.create_subscription(Bool, "/nav_pause", self.pause_callback, 10)
+        self.create_subscription(Bool, "/nav_spin", self.spin_callback, 10)
 
     def reset_tracking_history(self):
         self.V_prev = 0.0
@@ -284,18 +296,57 @@ class Navigator(BaseNavigator):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def is_stopped(self):
-        return self.now_sec() < self.stop_until
+        return self.paused or self.spinning
 
-    def detector_callback(self, msg: Bool):
-        now = self.now_sec()
-        if msg.data and now > self.stop_cooldown_until:
-            self.stop_until = now + 5.0
-            self.stop_cooldown_until = now + 5.0 + 8.0   # ignore the same sign after resuming
-            self.get_logger().info("Stop sign detected: pausing for 5 s.")
+    def pause_callback(self, msg: Bool):
+        if msg.data and not self.paused:
+            self.paused = True
+            self.pause_started = self.get_clock().now()
+            self.get_logger().info("Paused by mission manager.")
+        elif not msg.data and self.paused:
+            self.paused = False
+            self.end_pause()
+
+    def spin_callback(self, msg: Bool):
+        if msg.data != self.spinning:
+            self.spinning = bool(msg.data)
+            self.get_logger().info("Spinning." if self.spinning else "Spin finished.")
+
+    def can_compute_control(self) -> bool:
+        # Keep the control loop running while paused or spinning, even with no
+        # goal, so this node is the only one publishing /cmd_vel and its zero
+        # (or spin) command isn't fighting another publisher.
+        return self.is_stopped() or super().can_compute_control()
+
+    def compute_control(self) -> TurtleBotControl:
+        # Spinning (reindeer found): turn in place; the mission manager counts turns.
+        if self.spinning:
+            return TurtleBotControl(v=0.0, omega=float(self.om_max))
+        # While paused, return zero BEFORE the base class runs its mode logic,
+        # so it doesn't see the robot falling behind the plan and replan.
+        if self.paused:
+            return TurtleBotControl()
+        return super().compute_control()
+
+    def end_pause(self):
+        """Shift the plan clock forward by the paused time so tracking resumes
+        from the same point on the trajectory instead of jumping ahead."""
+        now = self.get_clock().now()
+        plan_start = getattr(self, "plan_start_time", None)
+        if plan_start is not None:
+            # If a new plan started mid-pause (e.g. a new /cmd_nav goal or a map
+            # update), only the part of the pause after it started counts.
+            shift_from = max(self.pause_started, plan_start)
+            self.plan_start_time = plan_start + (now - shift_from)
+        # The robot is actually at rest now.
+        self.V_prev = 0.0
+        self.om_prev = 0.0
+        self.pause_started = None
+        self.resumed_at = self.now_sec()
+        self.get_logger().info("Pause finished: resuming the plan.")
+
     def compute_heading_control(self, state: TurtleBotState,
                                 goal: TurtleBotState) -> TurtleBotControl:
-        if self.is_stopped():
-            return TurtleBotControl()
         control = TurtleBotControl()
         control.omega = float(self.kp * wrap_angle(goal.theta - state.theta))
         return control
@@ -306,11 +357,6 @@ class Navigator(BaseNavigator):
         # The base class supplies elapsed plan time and manages mode transitions.
         # Clamp only the spline evaluation time, never extrapolate past its domain.
         t_eval = float(np.clip(t, 0.0, plan.duration))
-        if self.is_stopped():
-            self.V_prev = 0.0
-            self.om_prev = 0.0
-            self.t_prev = float(t)   # keeps dt small when we resume
-            return TurtleBotControl()
         if t < self.t_prev:
             self.reset_tracking_history()
         dt = max(0.0, float(t) - self.t_prev)
@@ -348,12 +394,55 @@ class Navigator(BaseNavigator):
             lower = np.maximum(lower, occupancy.origin_xy)
             upper = np.minimum(upper, occupancy.origin_xy
                                + (occupancy.size_xy - 1) * occupancy.resolution)
-        planner = AStar(tuple(lower), tuple(upper), tuple(start), tuple(target),
-                        occupancy, resolution=resolution)
-        if not planner.solve() or len(planner.path) < 4:
+        path = None
+        if self.wants_straight_start():
+            path = self.plan_with_straight_start(state, start, target, occupancy,
+                                                 resolution, lower, upper)
+        if path is None:
+            planner = AStar(tuple(lower), tuple(upper), tuple(start), tuple(target),
+                            occupancy, resolution=resolution)
+            if planner.solve():
+                path = planner.path
+        if path is None or len(path) < 4:
             return None
+        self.first_plan_done = True
         self.reset_tracking_history()
-        return compute_smooth_plan(planner.path, self.v_desired, self.spline_alpha)
+        return compute_smooth_plan(path, self.v_desired, self.spline_alpha)
+
+    def wants_straight_start(self):
+        """True for the first plan after launch, and for plans made while paused
+        or within RESTART_WINDOW seconds after a pause ends."""
+        if not self.first_plan_done or self.paused:
+            return True
+        return (self.resumed_at is not None
+                and self.now_sec() < self.resumed_at + self.RESTART_WINDOW)
+
+    def plan_with_straight_start(self, state, start, target, occupancy,
+                                 resolution, lower, upper):
+        """Drive straight ahead first if that space is free, then A* from there.
+        Returns a path (list of tuples) or None to fall back to plain A*."""
+        heading = np.array([np.cos(state.theta), np.sin(state.theta)])
+        to_goal = target - start
+        dist_to_goal = np.linalg.norm(to_goal)
+        # Don't drive away from a goal that is behind us, only to turn back.
+        if dist_to_goal < 1e-6 or np.dot(heading, to_goal) <= 0.0:
+            return None
+        for run in self.STRAIGHT_RUNS:
+            # Leave room for A* to finish the path after the straight run.
+            if run > dist_to_goal - 2 * resolution:
+                continue
+            end = start + run * heading
+            if np.any(end < lower) or np.any(end > upper):
+                continue
+            steps = np.arange(self.STRAIGHT_CHECK_STEP, run + 1e-9, self.STRAIGHT_CHECK_STEP)
+            if not all(occupancy.is_free(start + d * heading) for d in steps):
+                continue
+            planner = AStar(tuple(lower), tuple(upper), tuple(end), tuple(target),
+                            occupancy, resolution=resolution)
+            if planner.solve():
+                self.get_logger().info(f"Straight start: driving {run:.2f} m ahead first.")
+                return [tuple(start)] + planner.path
+        return None
 
 
 def main():
