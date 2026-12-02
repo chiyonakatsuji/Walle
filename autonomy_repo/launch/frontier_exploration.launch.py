@@ -16,17 +16,21 @@ from launch_ros.substitutions import FindPackageShare
 
 PACKAGE = "autonomy_repo"   # CHANGE if your package has a different name
 
-# Detector node: BEST GUESS, see the step-by-step check in the detectors section below.
-DETECTOR_PACKAGE = "asl_tb3_lib"            # CHANGE to the package the detector comes from
-DETECTOR_EXECUTABLE = "object_detector.py"  # CHANGE to the detector's executable name
-DETECTOR_THRESHOLD = 0.5                    # CHANGE to match `ros2 param get <detector> threshold`
+# Detector node, confirmed with `ros2 pkg executables` / `ros2 node info`: the robot's
+# test_detector.launch.py runs it as /mobilenet_detector (package asl_tb3_driver, detector.py).
+# It subscribes to /image and publishes /detector_bool, /detector_class, /detector_image.
+# Parameters: target_classes, threshold, republish_img, use_sim_time.
+DETECTOR_PACKAGE = "asl_tb3_driver"
+DETECTOR_EXECUTABLE = "detector.py"
 
-# (topic label, target_classes). The model may see the reindeer as a "teddy bear";
-# if it shows up as something else in testing (e.g. "dog", "sheep"), add it here.
+# (topic label, target_classes, threshold). 0.9 is what the robot's own detector uses.
+# The reindeer may be recognised as a "teddy bear" with lower confidence: if
+# /reindeer_bool never turns true when it's in view, lower its threshold (e.g. 0.6),
+# and if it shows up under another label (e.g. "dog", "sheep"), add that label.
 DETECTOR_CLASSES = [
-    ("stop_sign", ["stop sign"]),
-    ("person", ["person"]),
-    ("reindeer", ["teddy bear"]),
+    ("stop_sign", ["stop sign"], 0.9),
+    ("person", ["person"], 0.9),
+    ("reindeer", ["teddy bear"], 0.9),
 ]
 
 
@@ -66,27 +70,18 @@ def generate_launch_description():
         ),
 
         # ---------------- Object detectors: one per class ----------------
-        # /detector_bool is a single True/False for "any of target_classes", so one
-        # detector can't say WHICH object it saw. We run one copy per class and
-        # rename its topics so mission_manager can tell them apart.
+        # /detector_bool is a single True/False for "any of target_classes", so we
+        # run one detector per class and rename its topics so mission_manager can
+        # tell them apart. Each one starts with its own target_classes and threshold,
+        # so no `ros2 param set` is needed.
         #
-        # >>> BEST GUESS - CHECK WHEN THE STACK IS RUNNING <<<
-        #   1. `ros2 node list`              -> find the detector's node name
-        #   2. `ros2 node info /<that node>` -> confirm it publishes /detector_bool
-        #                                       and /detector_image (exact names)
-        #   3. Find its package + executable: look at the launch file that starts it
-        #      (e.g. `ros2 pkg executables | grep -i detect`), then set
-        #      DETECTOR_PACKAGE and DETECTOR_EXECUTABLE at the top of this file.
-        #   4. `ros2 param list /<that node>` -> confirm the parameter names
-        #      `target_classes` and `threshold`; rename them below if different.
-        #   5. If the bringup/sim launch ALREADY starts a detector with
-        #      target_classes ["stop sign"], either delete stop_sign_detector below
-        #      and add a relay from /detector_bool to /stop_sign_bool, or leave it:
-        #      nothing subscribes to /detector_bool anymore, it just costs CPU.
-        #   6. /detector_image_decompressed is probably made by a separate
-        #      republish node from /detector_image, so it won't exist for the
-        #      renamed images. In RViz, add /stop_sign_image, /person_image,
-        #      /reindeer_image instead (or add republish nodes for them).
+        # These replace the robot's test_detector.launch.py (/mobilenet_detector):
+        # you don't need to launch that any more. If it is running anyway it is
+        # harmless, since nothing here listens to /detector_bool, but it uses the
+        # robot's CPU.
+        #
+        # In RViz, view /stop_sign_image, /person_image or /reindeer_image to see
+        # what each detector sees.
         *[
             Node(
                 package=DETECTOR_PACKAGE,
@@ -96,14 +91,15 @@ def generate_launch_description():
                 parameters=[{
                     "use_sim_time": use_sim_time,
                     "target_classes": classes,
-                    "threshold": DETECTOR_THRESHOLD,
+                    "threshold": threshold,
                 }],
                 remappings=[
                     ("/detector_bool", f"/{label}_bool"),
+                    ("/detector_class", f"/{label}_class"),
                     ("/detector_image", f"/{label}_image"),
                 ],
             )
-            for label, classes in DETECTOR_CLASSES
+            for label, classes, threshold in DETECTOR_CLASSES
         ],
 
         # ---------------- Mission manager: stop signs, pedestrians, reindeer ----------------
