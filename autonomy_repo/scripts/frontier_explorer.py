@@ -13,7 +13,10 @@ Exploration loop:
   1. Wait until we have both a map and a robot pose, then send the first goal.
   2. When the navigator reports success, pick the next-closest frontier.
   3. When the navigator reports failure, blacklist that goal and try another.
-  4. When no frontiers remain, log that exploration is finished and stop.
+  4. When no reachable frontiers remain, clear the blacklist and keep retrying
+     every few seconds as the map changes. Only declare exploration finished
+     after `give_up_time` seconds without reaching any goal (time spent paused
+     for a stop sign or pedestrian doesn't count).
   5. When mission_manager reports the mission is done, stop sending goals.
 
 Stopping for stop signs and pedestrians is handled by mission_manager.py, which
@@ -41,7 +44,10 @@ class FrontierExplorer(Node):
         self.declare_parameter("unoccupied_frac_min", 0.3)   # rule 3
         self.declare_parameter("occupied_thresh", 0.5)       # prob >= this counts as occupied
         self.declare_parameter("blacklist_radius", 0.3)      # [m] skip frontiers near failed goals
-        self.declare_parameter("min_goal_dist", 0.15)        # [m] skip frontiers we are already at
+        self.declare_parameter("blacklist_timeout", 30.0)    # [s] failed goals become eligible again
+        self.declare_parameter("min_goal_dist", 0.4)         # [m] skip frontiers too close to plan a path to
+        self.declare_parameter("retry_period", 2.0)          # [s] how often to look again when out of frontiers
+        self.declare_parameter("give_up_time", 30.0)         # [s] no goal reached and none left -> finished
         self.declare_parameter("heading_weight", 0.4)        # [m/rad] on start, prefer frontiers ahead
 
         # ---------------- State ----------------
@@ -49,8 +55,11 @@ class FrontierExplorer(Node):
         self.state = None
         self.started = False
         self.finished = False
-        self.failed_goals = []      # list of np.array([x, y]) that the planner could not reach
+        self.failed_goals = []      # list of (np.array([x, y]), time failed [s]) the planner could not reach
         self.current_goal = None
+        self.waiting_since = None   # [s] when we first ran out of frontiers since the last goal reached
+        self.paused = False         # mission_manager has paused the navigator
+        self.last_retry_tick = None
 
         # ---------------- ROS interfaces ----------------
         self.cmd_nav_pub = self.create_publisher(TurtleBotState, "/cmd_nav", 10)
@@ -58,17 +67,27 @@ class FrontierExplorer(Node):
         self.create_subscription(OccupancyGrid, "/map", self.map_callback, 10)
         self.create_subscription(Bool, "/nav_success", self.nav_success_callback, 10)
         self.create_subscription(Bool, "/mission_done", self.mission_done_callback, 10)
+        self.create_subscription(Bool, "/nav_pause", self.pause_callback, 10)
 
         # Checks once per second whether we can start (map + pose both received).
         self.start_timer = self.create_timer(1.0, self.try_start)
+        # While out of frontiers, look again periodically as the map fills in.
+        self.retry_timer = self.create_timer(
+            float(self.get_parameter("retry_period").value), self.retry_tick)
 
         self.get_logger().info("Frontier explorer ready, waiting for /map and /state ...")
 
     # ================================================================== #
     # Callbacks
     # ================================================================== #
+    def now_sec(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
     def state_callback(self, msg: TurtleBotState):
         self.state = msg
+
+    def pause_callback(self, msg: Bool):
+        self.paused = bool(msg.data)
 
     def map_callback(self, msg: OccupancyGrid):
         # VERIFY: argument names match how the base navigator constructs this object.
@@ -102,10 +121,12 @@ class FrontierExplorer(Node):
 
         if msg.data:
             self.get_logger().info("Reached frontier goal.")
+            self.waiting_since = None   # progress: restart the give-up clock
         else:
-            # Planning failed: remember this goal so we don't pick it again.
+            # Planning failed: skip this goal for a while (it may only be blocked
+            # temporarily, e.g. by a person the lidar mapped as an obstacle).
             if self.current_goal is not None:
-                self.failed_goals.append(self.current_goal.copy())
+                self.failed_goals.append((self.current_goal.copy(), self.now_sec()))
                 self.get_logger().warn(
                     f"Planning failed for ({self.current_goal[0]:.2f}, {self.current_goal[1]:.2f}), "
                     f"blacklisting it ({len(self.failed_goals)} total)."
@@ -159,17 +180,54 @@ class FrontierExplorer(Node):
         return np.asarray(frontier_states).reshape(-1, 2)
 
     def filter_frontiers(self, frontier_states, current_xy):
-        """Drop frontiers near blacklisted goals or right on top of the robot."""
+        """Drop frontiers near recently failed goals or too close to the robot."""
         keep = np.ones(len(frontier_states), dtype=bool)
 
+        # Forget failures older than blacklist_timeout.
+        timeout = float(self.get_parameter("blacklist_timeout").value)
+        now = self.now_sec()
+        self.failed_goals = [(xy, t) for xy, t in self.failed_goals if now - t < timeout]
+
         blacklist_radius = float(self.get_parameter("blacklist_radius").value)
-        for bad in self.failed_goals:
+        for bad, _ in self.failed_goals:
             keep &= np.linalg.norm(frontier_states - bad, axis=1) > blacklist_radius
 
         min_goal_dist = float(self.get_parameter("min_goal_dist").value)
         keep &= np.linalg.norm(frontier_states - current_xy, axis=1) > min_goal_dist
 
         return frontier_states[keep]
+
+    def handle_no_frontiers(self):
+        """Out of usable frontiers: clear the blacklist and retry later, unless we
+        have gone give_up_time without reaching a goal."""
+        now = self.now_sec()
+        if self.waiting_since is None:
+            self.waiting_since = now
+        give_up = float(self.get_parameter("give_up_time").value)
+        if now - self.waiting_since >= give_up:
+            self.finished = True
+            self.get_logger().info(
+                f"Finished exploring (no reachable frontier for {give_up:.0f} s).")
+            return
+        if self.failed_goals:
+            self.get_logger().info(
+                f"No usable frontiers; clearing {len(self.failed_goals)} blacklisted goals and retrying.")
+            self.failed_goals = []
+        else:
+            self.get_logger().info("No usable frontiers right now; retrying as the map updates.")
+
+    def retry_tick(self):
+        now = self.now_sec()
+        dt = 0.0 if self.last_retry_tick is None else now - self.last_retry_tick
+        self.last_retry_tick = now
+        if not self.started or self.finished or self.current_goal is not None:
+            return
+        if self.paused:
+            # Time stopped for a stop sign or pedestrian doesn't count toward giving up.
+            if self.waiting_since is not None:
+                self.waiting_since += dt
+            return
+        self.send_next_goal()
 
     def send_next_goal(self, prefer_ahead=False):
         """Send the closest frontier to the navigator. With prefer_ahead (used when
@@ -184,9 +242,8 @@ class FrontierExplorer(Node):
         frontier_states = self.filter_frontiers(frontier_states, current_xy)
 
         if len(frontier_states) == 0:
-            self.finished = True
             self.current_goal = None
-            self.get_logger().info("Finished exploring")
+            self.handle_no_frontiers()
             return
 
         distances = np.linalg.norm(frontier_states - current_xy, axis=1)
