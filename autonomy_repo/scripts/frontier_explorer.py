@@ -6,16 +6,19 @@ Data flow:
   /map   (nav_msgs/OccupancyGrid)    --> map_callback         --> self.occupancy
   /state (asl_tb3_msgs/TurtleBotState) --> state_callback     --> self.state
   /nav_success (std_msgs/Bool)       --> nav_success_callback --> choose next frontier
-  /detector_bool (std_msgs/Bool)     --> detector_callback    --> stop sign pause
+  /mission_done (std_msgs/Bool)      --> mission_done_callback --> stop exploring (reindeer found)
   /cmd_nav (asl_tb3_msgs/TurtleBotState) <-- goal for the navigator
-  /cmd_vel (geometry_msgs/Twist)     <-- zero velocity while paused
 
 Exploration loop:
   1. Wait until we have both a map and a robot pose, then send the first goal.
   2. When the navigator reports success, pick the next-closest frontier.
   3. When the navigator reports failure, blacklist that goal and try another.
   4. When no frontiers remain, log that exploration is finished and stop.
-  5. When a stop sign is detected, stop for 5 s, then resume the saved goal.
+  5. When mission_manager reports the mission is done, stop sending goals.
+
+Stopping for stop signs and pedestrians is handled by mission_manager.py, which
+pauses the navigator; the navigator then resumes its own plan, so this node
+does not need to resend anything.
 """
 
 import numpy as np
@@ -24,7 +27,6 @@ from rclpy.node import Node
 from scipy.signal import convolve2d
 
 from std_msgs.msg import Bool
-from geometry_msgs.msg import Twist
 from nav_msgs.msg import OccupancyGrid
 from asl_tb3_msgs.msg import TurtleBotState
 from asl_tb3_lib.grids import StochOccupancyGrid2D   # VERIFY: same import as the base navigator
@@ -40,8 +42,7 @@ class FrontierExplorer(Node):
         self.declare_parameter("occupied_thresh", 0.5)       # prob >= this counts as occupied
         self.declare_parameter("blacklist_radius", 0.3)      # [m] skip frontiers near failed goals
         self.declare_parameter("min_goal_dist", 0.15)        # [m] skip frontiers we are already at
-        self.declare_parameter("stop_duration", 5.0)         # [s] how long to stop at a stop sign
-        self.declare_parameter("stop_cooldown", 8.0)         # [s] ignore the detector after resuming
+        self.declare_parameter("heading_weight", 0.4)        # [m/rad] on start, prefer frontiers ahead
 
         # ---------------- State ----------------
         self.occupancy = None
@@ -51,20 +52,12 @@ class FrontierExplorer(Node):
         self.failed_goals = []      # list of np.array([x, y]) that the planner could not reach
         self.current_goal = None
 
-        # Stop sign state (Task 4.1)
-        self.paused = False
-        self.saved_goal = None
-        self.last_resume_time = None
-        self.pause_timer = None
-        self.hold_timer = None
-
         # ---------------- ROS interfaces ----------------
         self.cmd_nav_pub = self.create_publisher(TurtleBotState, "/cmd_nav", 10)
-        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self.create_subscription(TurtleBotState, "/state", self.state_callback, 10)
         self.create_subscription(OccupancyGrid, "/map", self.map_callback, 10)
         self.create_subscription(Bool, "/nav_success", self.nav_success_callback, 10)
-        self.create_subscription(Bool, "/detector_bool", self.detector_callback, 10)
+        self.create_subscription(Bool, "/mission_done", self.mission_done_callback, 10)
 
         # Checks once per second whether we can start (map + pose both received).
         self.start_timer = self.create_timer(1.0, self.try_start)
@@ -95,12 +88,15 @@ class FrontierExplorer(Node):
         self.started = True
         self.start_timer.cancel()
         self.get_logger().info("Map and pose received, starting exploration.")
-        self.send_next_goal()
+        self.send_next_goal(prefer_ahead=True)
+
+    def mission_done_callback(self, msg: Bool):
+        if msg.data and not self.finished:
+            self.finished = True
+            self.current_goal = None
+            self.get_logger().info("Mission done (reindeer found): no more exploration goals.")
 
     def nav_success_callback(self, msg: Bool):
-        # Ignore navigator results while we are paused at a stop sign.
-        if self.paused:
-            return
         if not self.started or self.finished:
             return
 
@@ -115,60 +111,6 @@ class FrontierExplorer(Node):
                     f"blacklisting it ({len(self.failed_goals)} total)."
                 )
 
-        self.send_next_goal()
-
-    # ================================================================== #
-    # Stop sign handling (Task 4.1)
-    # ================================================================== #
-    def detector_callback(self, msg: Bool):
-        if not msg.data or self.paused or not self.started or self.finished:
-            return
-
-        # Cooldown so we don't re-trigger on the same sign right after resuming.
-        if self.last_resume_time is not None:
-            cooldown = float(self.get_parameter("stop_cooldown").value)
-            since = (self.get_clock().now() - self.last_resume_time).nanoseconds * 1e-9
-            if since < cooldown:
-                return
-
-        duration = float(self.get_parameter("stop_duration").value)
-        self.paused = True
-        self.saved_goal = None if self.current_goal is None else self.current_goal.copy()
-        self.get_logger().info(f"Stop sign detected: stopping for {duration:.0f} s.")
-
-        # Keep commanding zero velocity while paused, and resume after `duration`.
-        self.hold_timer = self.create_timer(0.05, self.hold_still)
-        self.pause_timer = self.create_timer(duration, self.resume)
-
-    def hold_still(self):
-        self.cmd_vel_pub.publish(Twist())   # all zeros
-
-    def resume(self):
-        # The pause timer is periodic, so cancel it (and the hold timer) here.
-        for t in (self.pause_timer, self.hold_timer):
-            if t is not None:
-                t.cancel()
-                self.destroy_timer(t)
-        self.pause_timer = None
-        self.hold_timer = None
-
-        self.paused = False
-        self.last_resume_time = self.get_clock().now()
-        self.get_logger().info("Resuming exploration.")
-
-        # Continue to the goal we were driving to, unless we are already there.
-        if self.saved_goal is not None and self.state is not None:
-            current_xy = np.array([self.state.x, self.state.y])
-            min_dist = float(self.get_parameter("min_goal_dist").value)
-            if np.linalg.norm(self.saved_goal - current_xy) > min_dist:
-                goal = TurtleBotState()
-                goal.x = float(self.saved_goal[0])
-                goal.y = float(self.saved_goal[1])
-                goal.theta = float(np.arctan2(self.saved_goal[1] - current_xy[1],
-                                              self.saved_goal[0] - current_xy[0]))
-                self.current_goal = self.saved_goal
-                self.cmd_nav_pub.publish(goal)
-                return
         self.send_next_goal()
 
     # ================================================================== #
@@ -229,8 +171,11 @@ class FrontierExplorer(Node):
 
         return frontier_states[keep]
 
-    def send_next_goal(self):
-        if self.occupancy is None or self.state is None:
+    def send_next_goal(self, prefer_ahead=False):
+        """Send the closest frontier to the navigator. With prefer_ahead (used when
+        exploration starts), frontiers that need a big turn
+        are penalized so the robot heads off in the direction it already faces."""
+        if self.finished or self.occupancy is None or self.state is None:
             return
 
         current_xy = np.array([self.state.x, self.state.y])
@@ -245,7 +190,15 @@ class FrontierExplorer(Node):
             return
 
         distances = np.linalg.norm(frontier_states - current_xy, axis=1)
-        goal_xy = frontier_states[np.argmin(distances)]
+        cost = distances
+        if prefer_ahead:
+            offsets = frontier_states - current_xy
+            bearings = np.arctan2(offsets[:, 1], offsets[:, 0])
+            turn = np.abs(np.arctan2(np.sin(bearings - self.state.theta),
+                                     np.cos(bearings - self.state.theta)))
+            cost = distances + float(self.get_parameter("heading_weight").value) * turn
+        best = int(np.argmin(cost))
+        goal_xy = frontier_states[best]
         self.current_goal = goal_xy
 
         goal = TurtleBotState()
@@ -257,7 +210,7 @@ class FrontierExplorer(Node):
 
         self.get_logger().info(
             f"New frontier goal: ({goal.x:.2f}, {goal.y:.2f}), "
-            f"{distances.min():.2f} m away, {len(frontier_states)} candidates."
+            f"{distances[best]:.2f} m away, {len(frontier_states)} candidates."
         )
 
 

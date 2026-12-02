@@ -15,6 +15,7 @@ install(PROGRAMS
     scripts/heading_controller.py
     scripts/p3_plot.py
     scripts/frontier_explorer.py
+    scripts/mission_manager.py
     DESTINATION lib/${PROJECT_NAME}
 )
 
