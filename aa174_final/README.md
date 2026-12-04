@@ -175,6 +175,32 @@ stop sign seen within 0.6 m, person 1 m, Rudolph 0.8 m).
   against a wall, A* failed for every goal and the robot thought it was done; (2) a goal that
   failed early hid a whole corner of the map from exploration, which is where Rudolph was.
 
+### Re-tested in Gazebo Garden on Breno's Mac (Dec 4, 2026)
+
+Course container (Ubuntu 22.04, ROS 2 Humble, Gazebo Garden, real `asl_tb3_sim` + SLAM),
+`project_city`, same fake-camera scenario as above. Harness (on Breno's machine, not in this repo): `test_final_sim.command`
+(records `/state`, ground-truth `/sim/pose`, `/cmd_vel`, `/mission_status`, the map at every goal).
+Two bugs found and fixed:
+
+1. **Goals at the edge of the free zone were refused.** A\* snaps the goal onto its own grid (through
+   the robot, not the map cells), which can move it 2.5 cm into the wall zone. The explorer had checked
+   the unsnapped point, so the same goal failed instantly again and again; the robot froze ~12 s in the
+   narrow west street and only saw Rudolph from 0.73 m (detection range 0.8 m). Fix: `planning.py`
+   uses the nearest free grid node within `goal_tolerance` = 8 cm (below the navigator's 10 cm
+   `near_thresh`). Replaying the goals recorded in that run on the maps from the moment they were sent: all 6
+   instant failures while exploring now plan (the home goals after the SLAM jump in bug 2 still fail, as they should).
+   Test: `test_goal_at_edge_of_free_zone_is_still_reachable`.
+2. **RETURN_HOME could retry forever.** In one run slam_toolbox jumped ~0.8 m on the long bottom
+   street (localisation error vs. ground truth went from <0.1 m to 0.96 m) and drew a phantom wall
+   across the street; every plan home failed and the mission never ended. Fix: explorer parameter
+   `home_max_failures` (30): that many failed plans home while the robot stays put -> stop, state DONE,
+   "No path home found". Test: `test_home_unreachable_ends_mission`. (The SLAM jump itself is the
+   course's SLAM, not our code; it happened in 1 of 4 runs.)
+
+After the fixes: full mission DONE in 229 s sim time; 5 stop-sign stops of 6.0-6.2 s at zero speed
+(3 while exploring, 2 on the way home), pedestrian wait, Rudolph passed at 0.27 m (was 0.73 m),
+parked 0.11 m from the start, no instant planner failures.
+
 **What these tests can't check:** the real camera and network (torch could not be installed
 where this was written), the real SLAM map and odometry noise, and the real robot's speed and
 turning. Those are for Wednesday.

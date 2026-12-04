@@ -57,6 +57,26 @@ def test_astar_escapes_when_start_is_inside_wall_zone():
     assert plan_path(start, goal, Inflated(), 0.05, 10.0) is not None  # plan_path escapes by default
 
 
+def test_goal_at_edge_of_free_zone_is_still_reachable():
+    # Seen in Gazebo (project_city, west street): the explorer checked that a frontier goal was
+    # free, but A* snaps the goal onto its own grid (which passes through the robot, not through
+    # the map cells) and that moved it 2.5 cm into the wall zone, so every plan to it failed.
+    class Street(BoxWorld):
+        def is_free(self, xy):
+            return super().is_free(xy) and xy[0] <= 3.0          # wall zone starts at x = 3.0
+    start, goal = (1.013, 2.0), (3.0, 4.0)                        # goal exactly on the edge
+    a = AStar((0, 0), (10, 10), start, goal, Street(), resolution=0.05)
+    assert not Street().is_free(a.x_goal)                         # snapping pushed it out
+    assert not a.solve()                                          # old behaviour: refused
+    a = AStar((0, 0), (10, 10), start, goal, Street(), resolution=0.05, goal_tolerance=0.08)
+    assert a.solve()
+    end = np.array(a.path[-1])
+    assert Street().is_free(end) and np.linalg.norm(end - np.array(goal)) <= 0.08
+    assert plan_path(start, goal, Street(), 0.05, 10.0) is not None   # plan_path uses it by default
+    # a goal deep inside the wall zone is still refused
+    assert plan_path(start, (3.3, 4.0), Street(), 0.05, 10.0) is None
+
+
 def test_smoothing_short_and_long():
     pts, xs, ys, T = smooth_path([(0, 0), (0.1, 0)], v_desired=0.1)
     assert abs(T - 1.0) < 1e-6
@@ -170,6 +190,19 @@ def test_stop_sign_still_obeyed_on_the_way_home():
     m, tr = run_mission(lambda t: (t >= 30, False, 1 <= t <= 2), 45)
     assert any(s == M.STOP_SIGN for t, s, c in tr if t > 30)
     assert m.state == M.RETURN_HOME
+
+
+def test_home_unreachable_ends_mission():
+    m = M.Mission()
+    m.update(0.0, False, False, True)                     # Rudolph -> CELEBRATE
+    m.update(m.celebrate_time + 0.1, False, False, False)  # -> RETURN_HOME
+    assert m.state == M.RETURN_HOME
+    m.home_unreachable(100.0)
+    assert m.state == M.DONE and m.finished
+    assert m.update(101.0, False, False, False) == "stop"
+    m2 = M.Mission()
+    m2.home_unreachable(1.0)                              # ignored outside RETURN_HOME
+    assert m2.state == M.EXPLORE
 
 
 def test_search_and_look_then_find():

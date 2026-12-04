@@ -61,6 +61,13 @@ runs out, or if the new map shows an obstacle on the path.
   safety net, the explorer also notices when 3 goals in a row fail immediately (the problem is
   where the robot is, not the goals): it "forgives" those goals and tries again 2 s later
   (at most 3 times).
+  **Goal at the edge of the free zone (fixed Dec 4):** A\* snaps the goal onto its own grid, which
+  passes through the robot's position, not the map cells, so the goal can move up to 2.5 cm. A
+  frontier right at the edge of the free zone (they usually are) landed inside the wall zone and A\*
+  refused it instantly, even though the explorer had checked it was free. In Gazebo this stuck the
+  robot in the narrow west street, the one that leads to Rudolph. Now, if the snapped goal is not
+  free, A\* uses the nearest free neighbour (at most 8 cm from the requested goal, less than the
+  10 cm that `BaseNavigator` counts as "arrived").
 
 - **Smoothing (cubic spline):** the A* path is full of corners. We give each point a time
   (driving at 0.15 m/s) and fit a cubic spline x(t) and y(t) with `scipy.splrep`
@@ -162,6 +169,12 @@ detections in a row avoids stopping by mistake.
 
 **The traffic rules also apply on the way home** (RETURN_HOME): it stops at the sign and
 waits for the pedestrian the same way.
+
+**What if it can't get back home?** If the planner fails 30 times in a row while the robot stays in
+place (about 30 s), it stops and ends the mission (DONE) with "No path home found". This showed up in
+Gazebo: SLAM "jumped" about 80 cm on a long straight street and drew a wall that isn't there across
+the street; without this limit the robot kept retrying forever. Rudolph has already been found at
+that point, so the main part of the demo is not affected.
 
 ---
 

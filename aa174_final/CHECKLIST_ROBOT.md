@@ -17,6 +17,7 @@ In RViz, add an *Image* display on the `/detector_image` topic.
   `ros2 param set /aa174_perception reindeer_classes "['teddy bear', 'dog']"`
 - [ ] If the score p stays below 0.4, lower the minimum score: `ros2 param set /aa174_perception reindeer_threshold 0.3`
 - [ ] Check that `ros2 topic echo /detector/reindeer` shows `true` with Rudolph in view and `false` without him.
+- [ ] Write down the **largest distance at which he is always detected** (e.g. 1 m). The explorer's `search_radius` (0.8 m) must not be bigger than that: in Gazebo the robot found Rudolph from 0.71 m without getting closer. If it is smaller: `ros2 param set /frontier_explorer search_radius 0.5`
 - [ ] Turn debug off: `... show_all_classes false`
 
 ## 2. Stopping distance at the stop sign

@@ -82,6 +82,7 @@ class Explorer(Node):
         p("search", True)                 # search phase after the map is complete
         p("search_radius", 0.8)           # [m] places farther than this from our path get visited
         p("search_spacing", 0.25)         # [m] spacing of candidate search points
+        p("home_max_failures", 30)        # planner failures in a row (robot not moving) before we stop trying to get home
 
         gp = lambda name: self.get_parameter(name).value  # noqa: E731
         self.mission = M.Mission(
@@ -111,6 +112,8 @@ class Explorer(Node):
         self.none_since: T.Optional[float] = None   # when we first found no target
         self.blacklist_resets = 0
         self.visited: T.List[np.ndarray] = []   # where the robot has been (for the search phase)
+        self.home_fails = 0                       # failed plans home since the robot last moved
+        self.home_fail_pos: T.Optional[np.ndarray] = None
         self.log_printed = 0
 
         # ---- ROS I/O ----
@@ -212,6 +215,7 @@ class Explorer(Node):
             return
         if msg.data:
             self.quick_fails = 0
+            self.home_fails, self.home_fail_pos = 0, None
             if self.goal_kind == "home" and self.mission.state == M.RETURN_HOME:
                 self.mission.home_reached(self.now())
             elif self.goal_kind == "search" and self.mission.state == M.SEARCH:
@@ -220,8 +224,23 @@ class Explorer(Node):
             self.need_new_goal = True
         elif self.mission.moving:
             # a planning failure while we are paused is just a side effect of the pause
+            if self.goal_kind == "home" and self.mission.state == M.RETURN_HOME:
+                self.home_failed()
             self.fail_goal("planner could not find a path",
                            quick=self.now() - self.goal_sent_at < 1.5)
+
+    def home_failed(self) -> None:
+        """Count failed plans home while the robot stays in the same place. Seen in Gazebo: SLAM
+        jumped ~0.8 m, drew a wall across the street, and every plan home failed forever."""
+        here = np.array([self.state.x, self.state.y])
+        if self.home_fail_pos is None or np.linalg.norm(here - self.home_fail_pos) > 0.2:
+            self.home_fail_pos, self.home_fails = here, 0
+        self.home_fails += 1
+        if self.home_fails >= self.get_parameter("home_max_failures").value:
+            self.get_logger().warn(f"Could not plan a path home {self.home_fails} times in a row: stopping")
+            self.mission.home_unreachable(self.now())
+            self.print_mission_log()
+            self.mission_cmd_pub.publish(String(data="stop"))
 
     # ---- main loop -------------------------------------------------------------
     def tick(self) -> None:

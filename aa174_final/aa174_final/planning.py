@@ -32,6 +32,14 @@ class AStar:
     would fail for ANY goal. Cells within ``escape_radius`` of the start are therefore allowed
     even when they look occupied, at a high cost, so the path first leaves the wall zone by the
     shortest way and then continues normally.
+
+    ``goal_tolerance``: the goal is snapped onto this search grid, which passes through the
+    robot's position, not through the map's cells, so snapping can move it up to half a grid step.
+    A goal right at the edge of the free zone (frontiers often are) can land inside the wall
+    zone and be refused, even though it was free where the explorer checked it. Then the
+    nearest free grid node next to the snapped goal, no farther than ``goal_tolerance`` from the
+    requested goal, is used instead. Keep it below the navigator's ``near_thresh`` (0.1 m) so
+    arriving there still counts as reaching the goal.
     """
 
     def __init__(self,
@@ -44,7 +52,8 @@ class AStar:
                  max_expansions: int = 60000,
                  comfort=None,
                  near_wall_penalty: float = 4.0,
-                 escape_radius: float = 0.0) -> None:
+                 escape_radius: float = 0.0,
+                 goal_tolerance: float = 0.0) -> None:
         self.lo = np.asarray(statespace_lo, dtype=float)
         self.hi = np.asarray(statespace_hi, dtype=float)
         self.occupancy = occupancy
@@ -52,6 +61,8 @@ class AStar:
         self.offset = (float(x_init[0]), float(x_init[1]))
         self.x_init = self.snap(x_init)
         self.x_goal = self.snap(x_goal)
+        self.goal_requested = (float(x_goal[0]), float(x_goal[1]))
+        self.goal_tolerance = float(goal_tolerance)
         self.max_expansions = max_expansions
         self.path: T.Optional[T.List[Point]] = None
         self.comfort = comfort
@@ -102,11 +113,29 @@ class AStar:
                     out.append(n)
         return out
 
+    def nearest_free_goal(self) -> T.Optional[Point]:
+        """Free grid node next to the snapped goal, closest to the requested goal and within
+        ``goal_tolerance`` of it (None if there is none)."""
+        if self.goal_tolerance <= 0.0:
+            return None
+        r = self.resolution
+        best = None
+        for dx in (-r, 0.0, r):
+            for dy in (-r, 0.0, r):
+                n = self.snap((self.x_goal[0] + dx, self.x_goal[1] + dy))
+                d = self.distance(n, self.goal_requested)
+                if d <= self.goal_tolerance and self.is_free(n) and (best is None or d < best[0]):
+                    best = (d, n)
+        return None if best is None else best[1]
+
     # ---- search -------------------------------------------------------
     def solve(self) -> bool:
         """Returns True and fills ``self.path`` (list of (x, y)) if a path exists."""
         if not self.is_free(self.x_goal):
-            return False
+            goal = self.nearest_free_goal()
+            if goal is None:
+                return False
+            self.x_goal = goal
         # the start may look "occupied" when the robot is close to a wall
         # (the stochastic grid inflates obstacles), so we never test it.
         g = {self.x_init: 0.0}
@@ -183,7 +212,8 @@ def plan_path(state_xy: Point,
               bounds: T.Optional[T.Tuple[Point, Point]] = None,
               max_expansions: int = 200000,
               comfort=None,
-              escape_radius: float = 0.2):
+              escape_radius: float = 0.2,
+              goal_tolerance: float = 0.08):
     """A* + smoothing in one call. Returns None when no path is found.
 
     The search area is a square of +-``horizon`` around the robot, cut down to ``bounds``
@@ -197,7 +227,7 @@ def plan_path(state_xy: Point,
         hi = [min(hi[0], bounds[1][0]), min(hi[1], bounds[1][1])]
     astar = AStar(lo, hi, state_xy, goal_xy, occupancy, resolution,
                   max_expansions=max_expansions, comfort=comfort,
-                  escape_radius=escape_radius)
+                  escape_radius=escape_radius, goal_tolerance=goal_tolerance)
     if not astar.solve() or len(astar.path) < 2:
         return None
     return smooth_path(astar.path, v_desired, spline_alpha)

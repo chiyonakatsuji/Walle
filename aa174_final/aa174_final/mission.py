@@ -101,6 +101,12 @@ class Mission:
         if self.state == RETURN_HOME:
             self._switch(DONE, now, "Rudolph delivered back to the start. Mission complete!")
 
+    def home_unreachable(self, now: float) -> None:
+        """The planner keeps failing to find a way home (e.g. SLAM jumped and drew a wall
+        across the street): stop here instead of retrying forever. Rudolph was already found."""
+        if self.state == RETURN_HOME:
+            self._switch(DONE, now, "No path home found, stopping here. Rudolph was found: mission complete!")
+
     # ---- main update ---------------------------------------------------------
     def update(self, now: float, stop_sign: bool, person: bool, reindeer: bool) -> str:
         if person:
