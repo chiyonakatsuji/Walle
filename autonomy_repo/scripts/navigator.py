@@ -20,20 +20,29 @@ UNKNOWN_OK_NEAR_START = 0.3   # [m]
 UNKNOWN_OK_NEAR_GOAL = 0.15   # [m]
 
 
-def is_known(occupancy, x):
-    """True if the map cell containing x has been observed (is not -1).
-    Treats x as known if the map doesn't expose its cells, so planning still works."""
+def cell_value(occupancy, x):
+    """The map value of the cell containing x: -1 unknown, 0..100 occupancy, or None
+    if x is off the map. Returns NotImplemented if the map doesn't expose its cells."""
     probs = getattr(occupancy, "probs", None)
     if probs is None or not hasattr(occupancy, "state2grid"):
-        return True
+        return NotImplemented
     probs = np.asarray(probs)
     if probs.ndim != 2:
-        return True
+        return NotImplemented
     grid = np.asarray(occupancy.state2grid(np.asarray(x, dtype=float))).reshape(-1)
     gx, gy = int(grid[0]), int(grid[1])
     if not (0 <= gy < probs.shape[0] and 0 <= gx < probs.shape[1]):
-        return False
-    return probs[gy, gx] >= 0
+        return None
+    return probs[gy, gx]
+
+
+def is_known(occupancy, x):
+    """True if the map cell containing x has been observed (is not -1).
+    Treats x as known if the map doesn't expose its cells, so planning still works."""
+    value = cell_value(occupancy, x)
+    if value is NotImplemented:
+        return True
+    return value is not None and value >= 0
 
 
 class AStar(object):
@@ -313,6 +322,16 @@ class Navigator(BaseNavigator):
         self.STRAIGHT_RUNS = (0.5, 0.3, 0.15)   # [m] run lengths to try, longest first
         self.STRAIGHT_CHECK_STEP = 0.05         # [m] spacing of collision checks
         self.RESTART_WINDOW = 1.0               # [s] after a stop that still counts as a restart
+        # Back away when stuck: if planning fails because the robot has no free cell
+        # next to it (e.g. it is pressed against a wall, inside the wall's safety
+        # margin), reverse a little so the next plan has room to start. Only if the
+        # space behind is free on the map.
+        self.BACKUP_DIST = 0.2       # [m] how far to reverse
+        self.BACKUP_SPEED = 0.1      # [m/s]
+        self.BACKUP_SETTLE = 0.5     # [s] command zero after reversing, then hand back control
+        self.BACKUP_COOLDOWN = 3.0   # [s] after a backup before another may start
+        self.backup_until = None     # [s] reverse until this time
+        self.backup_stop_until = None  # [s] then hold still until this time
         self.create_subscription(Bool, "/nav_pause", self.pause_callback, 10)
         self.create_subscription(Bool, "/nav_spin", self.spin_callback, 10)
 
@@ -326,6 +345,9 @@ class Navigator(BaseNavigator):
 
     def is_stopped(self):
         return self.paused or self.spinning
+
+    def is_backing_up(self):
+        return self.backup_stop_until is not None and self.now_sec() < self.backup_stop_until
 
     def pause_callback(self, msg: Bool):
         if msg.data and not self.paused:
@@ -345,7 +367,7 @@ class Navigator(BaseNavigator):
         # Keep the control loop running while paused or spinning, even with no
         # goal, so this node is the only one publishing /cmd_vel and its zero
         # (or spin) command isn't fighting another publisher.
-        return self.is_stopped() or super().can_compute_control()
+        return self.is_stopped() or self.is_backing_up() or super().can_compute_control()
 
     def compute_control(self) -> TurtleBotControl:
         # Spinning (reindeer found): turn in place; the mission manager counts turns.
@@ -354,6 +376,12 @@ class Navigator(BaseNavigator):
         # While paused, return zero BEFORE the base class runs its mode logic,
         # so it doesn't see the robot falling behind the plan and replan.
         if self.paused:
+            return TurtleBotControl()
+        # Backing away from a wall after getting stuck, then holding still briefly.
+        if self.is_backing_up():
+            if self.now_sec() < self.backup_until:
+                return TurtleBotControl(v=-float(self.BACKUP_SPEED), omega=0.0)
+            self.reset_tracking_history()
             return TurtleBotControl()
         return super().compute_control()
 
@@ -432,11 +460,37 @@ class Navigator(BaseNavigator):
                             occupancy, resolution=resolution)
             if planner.solve():
                 path = planner.path
+            elif not planner.get_neighbors(planner.x_init):
+                # No free cell next to the robot: it is stuck against something.
+                self.start_backup(state, start, occupancy)
         if path is None or len(path) < 4:
             return None
         self.first_plan_done = True
         self.reset_tracking_history()
         return compute_smooth_plan(path, self.v_desired, self.spline_alpha)
+
+    def start_backup(self, state, start, occupancy):
+        """Reverse BACKUP_DIST straight back if the map shows that space is free."""
+        now = self.now_sec()
+        if self.backup_stop_until is not None and now < self.backup_stop_until + self.BACKUP_COOLDOWN:
+            return   # already backing up, or just did: don't keep reversing
+        heading = np.array([np.cos(state.theta), np.sin(state.theta)])
+        steps = np.arange(self.STRAIGHT_CHECK_STEP, self.BACKUP_DIST + 1e-9, self.STRAIGHT_CHECK_STEP)
+        # Every map cell up to a little past the stopping point (the robot's back edge)
+        # must be seen and free. This checks the cells themselves, not the planner's
+        # safety margin: a stuck robot is already inside a margin.
+        behind = [start - (d + 0.1) * heading for d in steps]
+        values = [cell_value(occupancy, p) for p in behind]
+        if any(v is NotImplemented for v in values):
+            ok = all(occupancy.is_free(p) for p in behind)
+        else:
+            ok = all(v is not None and 0 <= v < 50 for v in values)
+        if not ok:
+            self.get_logger().warn("Stuck: no free space next to the robot, and none behind to back into.")
+            return
+        self.backup_until = now + self.BACKUP_DIST / self.BACKUP_SPEED
+        self.backup_stop_until = self.backup_until + self.BACKUP_SETTLE
+        self.get_logger().warn(f"Stuck: no free space next to the robot. Backing up {self.BACKUP_DIST:.2f} m.")
 
     def wants_straight_start(self):
         """True for the first plan after launch, and for plans made while paused
