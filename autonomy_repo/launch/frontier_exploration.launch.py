@@ -25,12 +25,13 @@ DETECTOR_EXECUTABLE = "detector.py"
 
 # (topic label, target_classes, threshold). 0.9 is what the robot's own detector uses,
 # but at 0.9 stop signs and the reindeer were not being detected, so the stop sign is
-# lowered to 0.6 and the person to 0.7. The reindeer is 0.7: at 0.6 it sometimes fired
-# on a stop sign. If one triggers on things that aren't there, raise its threshold a little.
+# lowered to 0.6, the person to 0.8 and the reindeer to 0.7 (at 0.6 it sometimes fired
+# on a stop sign). If one triggers on things that aren't there, raise its threshold a little.
+# mission_manager.py also ignores person/reindeer detections while a stop sign is seen.
 # If the reindeer shows up under another label (e.g. "dog", "sheep"), add that label.
 DETECTOR_CLASSES = [
     ("stop_sign", ["stop sign"], 0.6),
-    ("person", ["person"], 0.7),
+    ("person", ["person"], 0.8),
     ("reindeer", ["teddy bear"], 0.7),
 ]
 

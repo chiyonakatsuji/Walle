@@ -19,6 +19,9 @@ Rules:
     for `person_clear_time` seconds, i.e. they have left the road.
   - Reindeer (seen as "teddy bear"): after `reindeer_confirm_count` detections in a
     row, spin 3 full turns, then stop for good. Nothing else is acted on after that.
+  - Something seen as a stop sign is not also a person or a reindeer: while a stop
+    sign has been seen in the last `stop_sign_exclusive_time` seconds, person and
+    reindeer detections are ignored.
 """
 
 import math
@@ -50,11 +53,13 @@ class MissionManager(Node):
         self.declare_parameter("person_clear_time", 2.0)      # [s] no person seen -> they have left
         self.declare_parameter("reindeer_confirm_count", 5)   # detections in a row to confirm
         self.declare_parameter("spin_turns", 3.0)             # full rotations when the reindeer is found
+        self.declare_parameter("stop_sign_exclusive_time", 0.5)  # [s] ignore person/reindeer after a stop sign
 
         self.mode = EXPLORE
         self.stop_until = 0.0          # [s] end of the current stop-sign stop
         self.stop_ignore_until = 0.0   # [s] end of the stop-sign cooldown
         self.last_person_time = None   # [s] last time a person was detected
+        self.last_stop_sign_seen = None  # [s] last time any stop sign was detected
         self.reindeer_streak = 0
         self.spin_total = 0.0          # [rad] rotation so far while celebrating
         self.last_theta = None
@@ -84,7 +89,16 @@ class MissionManager(Node):
     # ------------------------------------------------------------------ #
     # Detector callbacks
     # ------------------------------------------------------------------ #
+    def stop_sign_seen_recently(self) -> bool:
+        """True if a stop sign was detected in the last stop_sign_exclusive_time seconds:
+        whatever the other detectors see then is the stop sign, not a person or reindeer."""
+        return (self.last_stop_sign_seen is not None and
+                self.now_sec() - self.last_stop_sign_seen
+                <= float(self.param("stop_sign_exclusive_time")))
+
     def stop_sign_callback(self, msg: Bool):
+        if msg.data:
+            self.last_stop_sign_seen = self.now_sec()
         if not msg.data or self.finished_or_celebrating():
             return
         now = self.now_sec()
@@ -96,13 +110,14 @@ class MissionManager(Node):
         self.get_logger().info(f"Stop sign: stopping for {duration:.0f} s.")
 
     def person_callback(self, msg: Bool):
-        if msg.data and not self.finished_or_celebrating():
+        if msg.data and not self.finished_or_celebrating() and not self.stop_sign_seen_recently():
             self.last_person_time = self.now_sec()
 
     def reindeer_callback(self, msg: Bool):
         if self.finished_or_celebrating():
             return
-        self.reindeer_streak = self.reindeer_streak + 1 if msg.data else 0
+        seen = msg.data and not self.stop_sign_seen_recently()
+        self.reindeer_streak = self.reindeer_streak + 1 if seen else 0
         if self.reindeer_streak >= int(self.param("reindeer_confirm_count")):
             self.set_mode(CELEBRATE)
             self.spin_total = 0.0
