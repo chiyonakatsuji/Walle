@@ -35,14 +35,14 @@ DETECTOR_EXECUTABLE = "detector.py"
 
 # (topic label, target_class, threshold). 0.9 is what the robot's own detector uses,
 # but at 0.9 stop signs and the reindeer were not being detected, so the stop sign is
-# lowered to 0.5, the person to 0.8 and the reindeer to 0.7 (at 0.6 it sometimes fired
-# on a stop sign). If one triggers on things that aren't there, raise its threshold a little.
+# lowered to 0.5, the person to 0.8 and the reindeer to 0.5. If one triggers on things
+# that aren't there, raise its threshold a little.
 # Each detector takes one class; to also accept another label for the reindeer
 # (e.g. "dog"), add another detector entry with its own topic label.
 DETECTOR_CLASSES = [
     ("stop_sign", "stop sign", 0.5),
     ("person", "person", 0.8),
-    ("reindeer", "teddy bear", 0.7),
+    ("reindeer", "teddy bear", 0.5),
 ]
 
 
