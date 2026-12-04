@@ -13,11 +13,15 @@ Exploration loop:
   1. Wait until we have both a map and a robot pose, then send the first goal.
   2. When the navigator reports success, pick the next-closest frontier.
   3. When the navigator reports failure, blacklist that goal and try another.
-  4. When no reachable frontiers remain, clear the blacklist and keep retrying
-     every few seconds as the map changes. Only declare exploration finished
-     after `give_up_time` seconds without reaching any goal (time spent paused
-     for a stop sign or pedestrian doesn't count).
-  5. When mission_manager reports the mission is done, stop sending goals.
+  4. When no frontiers remain, visit free space the lidar has seen but the robot
+     hasn't been near yet (the camera sees much less than the lidar, so a reindeer
+     or stop sign could be in an area that is mapped but never looked at).
+     "Visited" means within `visit_radius` of somewhere the robot has been.
+  5. When neither frontiers nor unvisited free space remain, clear the blacklist and
+     keep retrying every few seconds as the map changes. Only declare exploration
+     finished after `give_up_time` seconds without reaching any goal (time spent
+     paused for a stop sign or pedestrian doesn't count).
+  6. When mission_manager reports the mission is done, stop sending goals.
 
 Stopping for stop signs and pedestrians is handled by mission_manager.py, which
 pauses the navigator; the navigator then resumes its own plan, so this node
@@ -42,13 +46,17 @@ class FrontierExplorer(Node):
         self.declare_parameter("window_size", 13)            # side length of heuristic window (cells)
         self.declare_parameter("unknown_frac_min", 0.2)      # rule 1
         self.declare_parameter("unoccupied_frac_min", 0.3)   # rule 3
+        self.declare_parameter("occupied_frac_max", 0.1)     # rule 2: a few obstacle cells allowed (doorways, walls)
         self.declare_parameter("occupied_thresh", 0.5)       # prob >= this counts as occupied
         self.declare_parameter("blacklist_radius", 0.3)      # [m] skip frontiers near failed goals
         self.declare_parameter("blacklist_timeout", 30.0)    # [s] failed goals become eligible again
         self.declare_parameter("min_goal_dist", 0.4)         # [m] skip frontiers too close to plan a path to
         self.declare_parameter("retry_period", 2.0)          # [s] how often to look again when out of frontiers
-        self.declare_parameter("give_up_time", 30.0)         # [s] no goal reached and none left -> finished
+        self.declare_parameter("give_up_time", 120.0)        # [s] no goal reached and none left -> finished
         self.declare_parameter("heading_weight", 0.4)        # [m/rad] on start, prefer frontiers ahead
+        self.declare_parameter("visit_radius", 1.0)          # [m] free space this close to the robot's path counts as visited
+        self.declare_parameter("visit_spacing", 0.5)         # [m] spacing of candidate points when visiting free space
+        self.declare_parameter("visit_record_step", 0.2)     # [m] record the robot's position every this far
 
         # ---------------- State ----------------
         self.occupancy = None
@@ -60,6 +68,7 @@ class FrontierExplorer(Node):
         self.waiting_since = None   # [s] when we first ran out of frontiers since the last goal reached
         self.paused = False         # mission_manager has paused the navigator
         self.last_retry_tick = None
+        self.visited_points = []    # robot positions (x, y) recorded every visit_record_step
 
         # ---------------- ROS interfaces ----------------
         self.cmd_nav_pub = self.create_publisher(TurtleBotState, "/cmd_nav", 10)
@@ -85,6 +94,10 @@ class FrontierExplorer(Node):
 
     def state_callback(self, msg: TurtleBotState):
         self.state = msg
+        xy = np.array([msg.x, msg.y])
+        step = float(self.get_parameter("visit_record_step").value)
+        if not self.visited_points or np.linalg.norm(xy - self.visited_points[-1]) >= step:
+            self.visited_points.append(xy)
 
     def pause_callback(self, msg: Bool):
         self.paused = bool(msg.data)
@@ -137,21 +150,26 @@ class FrontierExplorer(Node):
     # ================================================================== #
     # Exploration logic (ported from HW4 Problem 2)
     # ================================================================== #
+    def scaled_probs(self):
+        """Map cells as -1 (unknown) or 0..1 occupancy probability."""
+        probs = np.array(self.occupancy.probs, dtype=float)
+        # ROS OccupancyGrid uses -1 (unknown) and 0..100 (known). The notebook used 0..1.
+        # Rescale known cells to 0..1 so the same thresholds work in both places.
+        if probs.max() > 1.0:
+            known = probs >= 0
+            probs[known] = probs[known] / 100.0
+        return probs
+
     def explore(self):
         """Return frontier states, shape (N, 2), in (x, y) world coordinates."""
         occupancy = self.occupancy
         window_size = int(self.get_parameter("window_size").value)
         unknown_frac_min = float(self.get_parameter("unknown_frac_min").value)
         unoccupied_frac_min = float(self.get_parameter("unoccupied_frac_min").value)
+        occupied_frac_max = float(self.get_parameter("occupied_frac_max").value)
         occ_thresh = float(self.get_parameter("occupied_thresh").value)
 
-        probs = np.asarray(occupancy.probs, dtype=float)
-
-        # ROS OccupancyGrid uses -1 (unknown) and 0..100 (known). The notebook used 0..1.
-        # Rescale known cells to 0..1 so the same thresholds work in both places.
-        if probs.max() > 1.0:
-            known = probs >= 0
-            probs[known] = probs[known] / 100.0
+        probs = self.scaled_probs()
 
         unknown = (probs == -1).astype(float)
         occupied = (probs >= occ_thresh).astype(float)
@@ -163,11 +181,12 @@ class FrontierExplorer(Node):
         unoccupied_count = convolve2d(unoccupied, kernel, mode="same")
 
         unknown_frac = unknown_count / window_size**2
+        occupied_frac = occupied_count / window_size**2
         unoccupied_frac = unoccupied_count / window_size**2
 
         frontier_mask = (
             (unknown_frac >= unknown_frac_min)
-            & (occupied_count == 0)
+            & (occupied_frac <= occupied_frac_max)
             & (unoccupied_frac >= unoccupied_frac_min)
             & (unoccupied == 1)          # the cell itself must be known free
         )
@@ -178,6 +197,40 @@ class FrontierExplorer(Node):
 
         frontier_states = occupancy.grid2state(frontier_grid)
         return np.asarray(frontier_states).reshape(-1, 2)
+
+    def unvisited_free_space(self):
+        """Return points, shape (N, 2), in known free space that the robot hasn't been
+        within visit_radius of, on a grid visit_spacing apart."""
+        occupancy = self.occupancy
+        probs = self.scaled_probs()
+        occ_thresh = float(self.get_parameter("occupied_thresh").value)
+        res = float(occupancy.resolution)
+        height, width = probs.shape
+
+        # Mark every cell within visit_radius of a recorded robot position as visited.
+        visited = np.zeros((height, width), dtype=bool)
+        r = int(np.ceil(float(self.get_parameter("visit_radius").value) / res))
+        dy, dx = np.mgrid[-r:r + 1, -r:r + 1]
+        disk = dx**2 + dy**2 <= r**2
+        for xy in self.visited_points:
+            gx, gy = np.asarray(occupancy.state2grid(xy)).reshape(-1)[:2].astype(int)
+            x0, x1 = max(gx - r, 0), min(gx + r + 1, width)
+            y0, y1 = max(gy - r, 0), min(gy + r + 1, height)
+            if x0 >= x1 or y0 >= y1:
+                continue
+            visited[y0:y1, x0:x1] |= disk[y0 - (gy - r):y1 - (gy - r), x0 - (gx - r):x1 - (gx - r)]
+
+        # Candidate cells on a coarse grid: known free and not visited.
+        step = max(1, int(round(float(self.get_parameter("visit_spacing").value) / res)))
+        sub = np.zeros((height, width), dtype=bool)
+        sub[::step, ::step] = True
+        free = (probs >= 0) & (probs < occ_thresh)
+        cells = np.argwhere(sub & free & ~visited)[:, ::-1]   # (row, col) -> (x, y)
+        if len(cells) == 0:
+            return np.zeros((0, 2))
+        points = np.asarray(occupancy.grid2state(cells)).reshape(-1, 2)
+        # Only points outside the obstacle safety margin: the planner can't reach the rest.
+        return points[[bool(occupancy.is_free(p)) for p in points]].reshape(-1, 2)
 
     def filter_frontiers(self, frontier_states, current_xy):
         """Drop frontiers near recently failed goals or too close to the robot."""
@@ -211,10 +264,12 @@ class FrontierExplorer(Node):
             return
         if self.failed_goals:
             self.get_logger().info(
-                f"No usable frontiers; clearing {len(self.failed_goals)} blacklisted goals and retrying.")
+                f"No usable frontiers or unvisited free space; clearing "
+                f"{len(self.failed_goals)} blacklisted goals and retrying.")
             self.failed_goals = []
         else:
-            self.get_logger().info("No usable frontiers right now; retrying as the map updates.")
+            self.get_logger().info(
+                "No usable frontiers or unvisited free space right now; retrying as the map updates.")
 
     def retry_tick(self):
         now = self.now_sec()
@@ -240,6 +295,13 @@ class FrontierExplorer(Node):
 
         frontier_states = self.explore()
         frontier_states = self.filter_frontiers(frontier_states, current_xy)
+        kind = "frontier"
+
+        if len(frontier_states) == 0:
+            # Everything is mapped: go look at free space the robot hasn't been near.
+            frontier_states = self.filter_frontiers(self.unvisited_free_space(), current_xy)
+            kind = "unvisited free space"
+            prefer_ahead = False
 
         if len(frontier_states) == 0:
             self.current_goal = None
@@ -266,7 +328,7 @@ class FrontierExplorer(Node):
         self.cmd_nav_pub.publish(goal)
 
         self.get_logger().info(
-            f"New frontier goal: ({goal.x:.2f}, {goal.y:.2f}), "
+            f"New {kind} goal: ({goal.x:.2f}, {goal.y:.2f}), "
             f"{distances[best]:.2f} m away, {len(frontier_states)} candidates."
         )
 
