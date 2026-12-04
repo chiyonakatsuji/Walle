@@ -3,12 +3,23 @@ import rclpy
 from asl_tb3_lib.control import BaseController
 from asl_tb3_msgs.msg import TurtleBotControl
 from rclpy.parameter import Parameter
+from std_msgs.msg import Bool
 
 class PerceptionController(BaseController):
     def __init__(self):
         super().__init__("perception_controller")
         self.declare_parameter("active", True)
         self.stop_start = None
+        # Obey the mission manager's stop (stop sign / pedestrian): send zero while paused.
+        self.paused = False
+        self.create_subscription(Bool, "/nav_pause", self.pause_callback, 10)
+
+    def pause_callback(self, msg: Bool):
+        self.paused = bool(msg.data)
+
+    def can_compute_control(self) -> bool:
+        # False -> BaseController publishes zero velocity.
+        return not self.paused
     @property
     def active(self) -> bool:
         return self.get_parameter("active").value

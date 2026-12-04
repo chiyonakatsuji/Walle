@@ -312,6 +312,7 @@ class Navigator(BaseNavigator):
         # Pause / spin requests come from mission_manager.py, which decides
         # when to stop (stop sign, pedestrian) and when to celebrate (reindeer).
         self.paused = False
+        self.pending_goal = None    # goal received while paused, planned when the pause ends
         self.spinning = False
         self.pause_started = None   # rclpy Time when the current pause began
         self.resumed_at = None      # [s] when the last pause ended
@@ -358,6 +359,15 @@ class Navigator(BaseNavigator):
             self.paused = False
             self.end_pause()
 
+    def replan(self, goal):
+        """While paused, don't plan (a new goal or a map update would otherwise start a
+        new plan mid-stop): remember the goal and plan for it when the pause ends."""
+        if self.paused:
+            self.pending_goal = goal
+            self.get_logger().info("Paused: will plan for the new goal when the pause ends.")
+            return
+        super().replan(goal)
+
     def spin_callback(self, msg: Bool):
         if msg.data != self.spinning:
             self.spinning = bool(msg.data)
@@ -401,6 +411,10 @@ class Navigator(BaseNavigator):
         self.pause_started = None
         self.resumed_at = self.now_sec()
         self.get_logger().info("Pause finished: resuming the plan.")
+        # A goal or replan that arrived during the pause is handled now.
+        if self.pending_goal is not None:
+            goal, self.pending_goal = self.pending_goal, None
+            self.replan(goal)
 
     def compute_heading_control(self, state: TurtleBotState,
                                 goal: TurtleBotState) -> TurtleBotControl:

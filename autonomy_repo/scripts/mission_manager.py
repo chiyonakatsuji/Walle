@@ -12,6 +12,9 @@ Outputs (republished every tick, so a node that starts late still gets them):
   /nav_pause    (std_msgs/Bool)  navigator outputs zero and freezes its plan clock
   /nav_spin     (std_msgs/Bool)  navigator spins in place
   /mission_done (std_msgs/Bool)  frontier explorer stops sending goals
+  /cmd_vel      (geometry_msgs/Twist)  zero, at 20 Hz, but ONLY while stopped for a stop
+                sign or pedestrian: a safety override so the robot stays still even if
+                another node is publishing velocity commands. Not published otherwise.
 
 Rules:
   - Stop sign: stop for 5 s, then ignore stop signs for 8 s so we can drive past it.
@@ -25,6 +28,7 @@ import math
 
 import rclpy
 from rclpy.node import Node
+from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool
 
 from asl_tb3_msgs.msg import TurtleBotState
@@ -62,6 +66,7 @@ class MissionManager(Node):
         self.pause_pub = self.create_publisher(Bool, "/nav_pause", 10)
         self.spin_pub = self.create_publisher(Bool, "/nav_spin", 10)
         self.done_pub = self.create_publisher(Bool, "/mission_done", 10)
+        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
 
         self.create_subscription(Bool, "/stop_sign_bool", self.stop_sign_callback, 10)
         self.create_subscription(Bool, "/person_bool", self.person_callback, 10)
@@ -69,6 +74,8 @@ class MissionManager(Node):
         self.create_subscription(TurtleBotState, "/state", self.state_callback, 10)
 
         self.create_timer(0.1, self.tick)
+        # Faster than the 10 Hz control loops, so a zero command is always the latest one.
+        self.create_timer(0.05, self.hold_still)
         self.get_logger().info("Mission manager ready.")
 
     # ------------------------------------------------------------------ #
@@ -144,6 +151,11 @@ class MissionManager(Node):
         self.pause_pub.publish(Bool(data=self.mode != EXPLORE))
         self.spin_pub.publish(Bool(data=self.mode == CELEBRATE))
         self.done_pub.publish(Bool(data=self.mode == DONE))
+
+    def hold_still(self):
+        """While stopped for a stop sign or pedestrian, send zero velocity directly."""
+        if self.mode in (STOP_SIGN, WAIT_PEDESTRIAN):
+            self.cmd_vel_pub.publish(Twist())
 
 
 def main():

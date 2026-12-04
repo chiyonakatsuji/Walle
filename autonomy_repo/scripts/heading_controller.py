@@ -6,6 +6,7 @@ import rclpy
 from asl_tb3_lib.control import BaseHeadingController
 from asl_tb3_lib.math_utils import wrap_angle
 from asl_tb3_msgs.msg import TurtleBotControl, TurtleBotState
+from std_msgs.msg import Bool
 
 
 class HeadingController(BaseHeadingController):
@@ -15,6 +16,16 @@ class HeadingController(BaseHeadingController):
         super().__init__()
         self.declare_parameter("kp", 2.0)
         #self.kp = 2.0
+        # Obey the mission manager's stop (stop sign / pedestrian): send zero while paused.
+        self.paused = False
+        self.create_subscription(Bool, "/nav_pause", self.pause_callback, 10)
+
+    def pause_callback(self, msg: Bool):
+        self.paused = bool(msg.data)
+
+    def can_compute_control(self) -> bool:
+        # False -> BaseController publishes zero velocity.
+        return not self.paused and super().can_compute_control()
     
     @property
     def kp(self) -> float:
