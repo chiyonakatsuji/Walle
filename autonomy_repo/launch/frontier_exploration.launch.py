@@ -102,6 +102,16 @@ def generate_launch_description():
             for label, classes, threshold in DETECTOR_CLASSES
         ],
 
+        # ---------------- Detection summary: one topic saying what is seen ----------------
+        # /detected lists the classes seen now (e.g. "stop_sign, reindeer" or "none");
+        # /stop_or_reindeer_bool is true if a stop sign or the reindeer is seen.
+        Node(
+            executable="detection_summary.py",
+            package=PACKAGE,
+            output="screen",
+            parameters=[{"use_sim_time": use_sim_time}],
+        ),
+
         # ---------------- Mission manager: stop signs, pedestrians, reindeer ----------------
         Node(
             executable="mission_manager.py",

@@ -16,6 +16,7 @@ install(PROGRAMS
     scripts/p3_plot.py
     scripts/frontier_explorer.py
     scripts/mission_manager.py
+    scripts/detection_summary.py
     DESTINATION lib/${PROJECT_NAME}
 )
 
