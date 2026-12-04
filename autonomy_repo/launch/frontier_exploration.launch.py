@@ -23,14 +23,15 @@ PACKAGE = "autonomy_repo"   # CHANGE if your package has a different name
 DETECTOR_PACKAGE = "asl_tb3_driver"
 DETECTOR_EXECUTABLE = "detector.py"
 
-# (topic label, target_classes, threshold). 0.9 is what the robot's own detector uses.
-# The reindeer may be recognised as a "teddy bear" with lower confidence: if
-# /reindeer_bool never turns true when it's in view, lower its threshold (e.g. 0.6),
-# and if it shows up under another label (e.g. "dog", "sheep"), add that label.
+# (topic label, target_classes, threshold). 0.9 is what the robot's own detector uses,
+# but at 0.9 stop signs and the reindeer were not being detected, so those two are
+# lowered to 0.6 and the person detector to 0.7. If one now triggers on things that
+# aren't there, raise its threshold a little.
+# If the reindeer shows up under another label (e.g. "dog", "sheep"), add that label.
 DETECTOR_CLASSES = [
-    ("stop_sign", ["stop sign"], 0.9),
-    ("person", ["person"], 0.9),
-    ("reindeer", ["teddy bear"], 0.9),
+    ("stop_sign", ["stop sign"], 0.6),
+    ("person", ["person"], 0.7),
+    ("reindeer", ["teddy bear"], 0.6),
 ]
 
 
