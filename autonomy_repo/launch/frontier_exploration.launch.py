@@ -16,29 +16,22 @@ from launch_ros.substitutions import FindPackageShare
 
 PACKAGE = "autonomy_repo"   # CHANGE if your package has a different name
 
-# Detector node: asl_tb3_driver's detector.py, the node the robot's test_detector.launch.py
-# runs as /mobilenet_detector. It subscribes to /image and publishes /detector_bool (true if
-# the target class is seen with score > threshold) and /detector_image (the camera image
-# with boxes and labels).
+# Object detection: ONE node (scripts/multi_detector.py) runs the COCO SSDLite model
+# once per camera frame and publishes /stop_sign_bool, /person_bool and /reindeer_bool
+# from that single result. It reads the robot's JPEG stream /image/compressed (much
+# smaller over wifi than the raw /image) and only ever works on the newest frame.
+# In RViz, /detections_image shows every box and label.
 #
-# The class parameter's name differs between versions of detector.py:
-#   - the public StanfordASL/asl-tb3-driver version reads `target_class` (one name,
-#     default "stop sign"),
-#   - the robot's version was confirmed earlier to read `target_classes` (a list).
-# A node silently ignores a parameter it doesn't declare, so passing the wrong name
-# leaves the detector on its default class. We pass BOTH names; each version uses its
-# own and ignores the other. Check on the robot with:
-#   ros2 param list /stop_sign_detector
-#   ros2 param get /stop_sign_detector target_classes   (or target_class)
-DETECTOR_PACKAGE = "asl_tb3_driver"
-DETECTOR_EXECUTABLE = "detector.py"
+# On the robot, start the camera WITHOUT asl_tb3_driver's own detector:
+#   ros2 launch asl_tb3_driver bringup.launch.py            (camera:=false, the default)
+#   ros2 launch autonomy_repo robot_camera.launch.py
+# (bringup.launch.py camera:=true also starts detector.py on the robot, which would run
+# the model a second time for nothing.)
 
-# (topic label, target_class, threshold). 0.9 is what the robot's own detector uses,
+# (topic name, COCO class, threshold). 0.9 is what the robot's own detector uses,
 # but at 0.9 stop signs and the reindeer were not being detected, so the stop sign is
 # lowered to 0.5, the person to 0.8 and the reindeer to 0.5. If one triggers on things
 # that aren't there, raise its threshold a little.
-# Each detector takes one class; to also accept another label for the reindeer
-# (e.g. "dog"), add another detector entry with its own topic label.
 DETECTOR_CLASSES = [
     ("stop_sign", "stop sign", 0.5),
     ("person", "person", 0.8),
@@ -51,6 +44,10 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="true"),
+        # Camera input for the detector: the robot's JPEG stream by default. For a
+        # simulator that only publishes raw images: image_topic:=/image compressed:=false
+        DeclareLaunchArgument("image_topic", default_value="/image/compressed"),
+        DeclareLaunchArgument("compressed", default_value="true"),
 
         # ---------------- RViz (requirement 4: see the map build in real time) ----------------
         IncludeLaunchDescription(
@@ -81,39 +78,19 @@ def generate_launch_description():
             parameters=[{"use_sim_time": use_sim_time}],
         ),
 
-        # ---------------- Object detectors: one per class ----------------
-        # Each detector looks for one class and /detector_bool is just True/False,
-        # so we run one detector per class and rename its topics so mission_manager can
-        # tell them apart. Each one starts with its own target_class and threshold,
-        # so no `ros2 param set` is needed.
-        #
-        # These replace the robot's test_detector.launch.py (/mobilenet_detector):
-        # you don't need to launch that any more. If it is running anyway it is
-        # harmless, since nothing here listens to /detector_bool, but it uses the
-        # robot's CPU.
-        #
-        # In RViz, view /stop_sign_image, /person_image or /reindeer_image to see
-        # what each detector sees.
-        *[
-            Node(
-                package=DETECTOR_PACKAGE,
-                executable=DETECTOR_EXECUTABLE,
-                name=f"{label}_detector",
-                output="screen",
-                parameters=[{
-                    "use_sim_time": use_sim_time,
-                    "target_class": target_class,      # public detector.py
-                    "target_classes": [target_class],  # robot's detector.py
-                    "threshold": threshold,
-                }],
-                remappings=[
-                    ("/detector_bool", f"/{label}_bool"),
-                    ("/detector_image", f"/{label}_image"),
-                    ("/detector_class", f"/{label}_class"),   # only if this version publishes it
-                ],
-            )
-            for label, target_class, threshold in DETECTOR_CLASSES
-        ],
+        # ---------------- Object detector: one model run per frame, all classes ----------------
+        Node(
+            executable="multi_detector.py",
+            package=PACKAGE,
+            output="screen",
+            parameters=[{
+                "use_sim_time": use_sim_time,
+                "image_topic": LaunchConfiguration("image_topic"),
+                "compressed": LaunchConfiguration("compressed"),
+                **{f"{name}_class": target_class for name, target_class, _ in DETECTOR_CLASSES},
+                **{f"{name}_threshold": threshold for name, _, threshold in DETECTOR_CLASSES},
+            }],
+        ),
 
         # ---------------- Detection summary: one topic saying what is seen ----------------
         # /detected lists the classes seen now (e.g. "stop_sign, reindeer" or "none");

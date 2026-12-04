@@ -17,6 +17,7 @@ install(PROGRAMS
     scripts/frontier_explorer.py
     scripts/mission_manager.py
     scripts/detection_summary.py
+    scripts/multi_detector.py
     DESTINATION lib/${PROJECT_NAME}
 )
 
