@@ -12,6 +12,30 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 #from utils import plot_line_segments
 
+# Unknown map cells (value -1, grey in RViz) are treated as blocked, so plans only go
+# through space the lidar has actually seen to be free. The exceptions are small
+# circles around the start and the goal: the lidar can't see the floor right next to
+# the robot, and a frontier goal sits at the edge of unknown space by definition.
+UNKNOWN_OK_NEAR_START = 0.3   # [m]
+UNKNOWN_OK_NEAR_GOAL = 0.15   # [m]
+
+
+def is_known(occupancy, x):
+    """True if the map cell containing x has been observed (is not -1).
+    Treats x as known if the map doesn't expose its cells, so planning still works."""
+    probs = getattr(occupancy, "probs", None)
+    if probs is None or not hasattr(occupancy, "state2grid"):
+        return True
+    probs = np.asarray(probs)
+    if probs.ndim != 2:
+        return True
+    grid = np.asarray(occupancy.state2grid(np.asarray(x, dtype=float))).reshape(-1)
+    gx, gy = int(grid[0]), int(grid[1])
+    if not (0 <= gy < probs.shape[0] and 0 <= gx < probs.shape[1]):
+        return False
+    return probs[gy, gx] >= 0
+
+
 class AStar(object):
     """Represents a motion planning problem to be solved using A*"""
 
@@ -52,7 +76,12 @@ class AStar(object):
         for i in range(len(x)):
             if x[i] < self.statespace_lo[i] or x[i] > self.statespace_hi[i]:
                 return False
-        return self.occupancy.is_free(np.asarray(x, dtype=float))
+        if not self.occupancy.is_free(np.asarray(x, dtype=float)):
+            return False
+        # Don't plan through unknown space, except right around the start and goal.
+        return (is_known(self.occupancy, x)
+                or self.distance(x, self.x_init) <= UNKNOWN_OK_NEAR_START
+                or self.distance(x, self.x_goal) <= UNKNOWN_OK_NEAR_GOAL)
         #raise NotImplementedError("is_free not implemented")
         ########## Code ends here ##########
 
@@ -435,7 +464,11 @@ class Navigator(BaseNavigator):
             if np.any(end < lower) or np.any(end > upper):
                 continue
             steps = np.arange(self.STRAIGHT_CHECK_STEP, run + 1e-9, self.STRAIGHT_CHECK_STEP)
-            if not all(occupancy.is_free(start + d * heading) for d in steps):
+            # Every point of the run must be free and, beyond the robot's own blind
+            # spot, already seen by the lidar: never drive straight into unknown space.
+            if not all(occupancy.is_free(start + d * heading)
+                       and (d <= UNKNOWN_OK_NEAR_START or is_known(occupancy, start + d * heading))
+                       for d in steps):
                 continue
             planner = AStar(tuple(lower), tuple(upper), tuple(end), tuple(target),
                             occupancy, resolution=resolution)
