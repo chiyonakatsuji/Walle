@@ -15,8 +15,6 @@ Outputs (published 5 times a second):
 
 A detector that has not said True within `stale_time` seconds counts as not seeing
 anything, so a detector that stops publishing doesn't leave a stale True behind.
-Something seen as a stop sign is not also reported as a person or reindeer, the same
-rule mission_manager.py uses.
 Each change is also logged, so the launch terminal shows what is being seen.
 """
 
@@ -62,8 +60,6 @@ class DetectionSummary(Node):
         stale = float(self.get_parameter("stale_time").value)
         seen = [label for label in LABELS
                 if self.last_true[label] is not None and now - self.last_true[label] <= stale]
-        if "stop_sign" in seen:
-            seen = ["stop_sign"]
 
         self.detected_pub.publish(String(data=", ".join(seen) if seen else "none"))
         self.stop_or_reindeer_pub.publish(
