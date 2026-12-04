@@ -13,15 +13,20 @@ Exploration loop:
   1. Wait until we have both a map and a robot pose, then send the first goal.
   2. When the navigator reports success, pick the next-closest frontier.
   3. When the navigator reports failure, blacklist that goal and try another.
-  4. When no frontiers remain, visit free space the lidar has seen but the robot
+     A goal not reached within `goal_timeout` seconds is treated as failed too.
+  4. Only goals the navigator can actually reach are sent: the explorer builds the
+     same safety-margin map the navigator plans on and keeps goals in the free
+     space connected to the robot (see reachable_mask). Frontiers inside a wall's
+     margin, in the lidar shadow right behind an object, or past a gap too narrow
+     for the robot are skipped instead of failing one after another.
+  5. When no frontiers remain, visit free space the lidar has seen but the robot
      hasn't been near yet (the camera sees much less than the lidar, so a reindeer
      or stop sign could be in an area that is mapped but never looked at).
      "Visited" means within `visit_radius` of somewhere the robot has been.
-  5. When neither frontiers nor unvisited free space remain, clear the blacklist and
-     keep retrying every few seconds as the map changes. Only declare exploration
-     finished after `give_up_time` seconds without reaching any goal (time spent
-     paused for a stop sign or pedestrian doesn't count).
-  6. When mission_manager reports the mission is done, stop sending goals.
+  6. When everything is mapped and visited and the reindeer still hasn't been found,
+     forget the visited places and sweep the free space again. Exploration only ends
+     when mission_manager reports the mission is done (reindeer found), or, if
+     `give_up_time` > 0, after that many seconds without any goal to go to.
 
 Stopping for stop signs and pedestrians is handled by mission_manager.py, which
 pauses the navigator; the navigator then resumes its own plan, so this node
@@ -31,6 +36,7 @@ does not need to resend anything.
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from scipy.ndimage import label
 from scipy.signal import convolve2d
 
 from std_msgs.msg import Bool
@@ -52,7 +58,8 @@ class FrontierExplorer(Node):
         self.declare_parameter("blacklist_timeout", 30.0)    # [s] failed goals become eligible again
         self.declare_parameter("min_goal_dist", 0.4)         # [m] skip frontiers too close to plan a path to
         self.declare_parameter("retry_period", 2.0)          # [s] how often to look again when out of frontiers
-        self.declare_parameter("give_up_time", 120.0)        # [s] no goal reached and none left -> finished
+        self.declare_parameter("give_up_time", 0.0)          # [s] no goal to go to for this long -> finished; 0 = never (keep looking for the reindeer)
+        self.declare_parameter("goal_timeout", 90.0)         # [s] goal not reached in this long (pauses excluded) -> treat as failed
         self.declare_parameter("heading_weight", 0.4)        # [m/rad] on start, prefer frontiers ahead
         self.declare_parameter("visit_radius", 1.0)          # [m] free space this close to the robot's path counts as visited
         self.declare_parameter("visit_spacing", 0.5)         # [m] spacing of candidate points when visiting free space
@@ -65,6 +72,7 @@ class FrontierExplorer(Node):
         self.finished = False
         self.failed_goals = []      # list of (np.array([x, y]), time failed [s]) the planner could not reach
         self.current_goal = None
+        self.goal_age = 0.0         # [s] time spent on the current goal, not counting pauses
         self.waiting_since = None   # [s] when we first ran out of frontiers since the last goal reached
         self.paused = False         # mission_manager has paused the navigator
         self.last_retry_tick = None
@@ -136,16 +144,21 @@ class FrontierExplorer(Node):
             self.get_logger().info("Reached frontier goal.")
             self.waiting_since = None   # progress: restart the give-up clock
         else:
-            # Planning failed: skip this goal for a while (it may only be blocked
-            # temporarily, e.g. by a person the lidar mapped as an obstacle).
-            if self.current_goal is not None:
-                self.failed_goals.append((self.current_goal.copy(), self.now_sec()))
-                self.get_logger().warn(
-                    f"Planning failed for ({self.current_goal[0]:.2f}, {self.current_goal[1]:.2f}), "
-                    f"blacklisting it ({len(self.failed_goals)} total)."
-                )
+            self.blacklist_current_goal("Planning failed")
 
         self.send_next_goal()
+
+    def blacklist_current_goal(self, reason):
+        """Skip the current goal for a while (it may only be blocked temporarily,
+        e.g. by a person the lidar mapped as an obstacle)."""
+        if self.current_goal is None:
+            return
+        self.failed_goals.append((self.current_goal.copy(), self.now_sec()))
+        self.get_logger().warn(
+            f"{reason} for ({self.current_goal[0]:.2f}, {self.current_goal[1]:.2f}), "
+            f"blacklisting it ({len(self.failed_goals)} total)."
+        )
+        self.current_goal = None
 
     # ================================================================== #
     # Exploration logic (ported from HW4 Problem 2)
@@ -228,9 +241,59 @@ class FrontierExplorer(Node):
         cells = np.argwhere(sub & free & ~visited)[:, ::-1]   # (row, col) -> (x, y)
         if len(cells) == 0:
             return np.zeros((0, 2))
-        points = np.asarray(occupancy.grid2state(cells)).reshape(-1, 2)
-        # Only points outside the obstacle safety margin: the planner can't reach the rest.
-        return points[[bool(occupancy.is_free(p)) for p in points]].reshape(-1, 2)
+        return np.asarray(occupancy.grid2state(cells)).reshape(-1, 2)
+
+    def reachable_mask(self, current_xy):
+        """Map cells (rows = y, cols = x) the navigator can plan a path to from the robot,
+        or None if that can't be worked out (the robot itself is inside a safety margin;
+        the navigator backs up then).
+
+        A cell counts if it is outside every obstacle's safety margin (the same test as
+        the navigator's occupancy.is_free: the window around it must be < thresh
+        likely to hold an obstacle), it has been seen (the navigator doesn't plan
+        through unknown space, except right next to the robot), and it connects to
+        the robot through such cells."""
+        occupancy = self.occupancy
+        probs = np.asarray(occupancy.probs, dtype=float)
+        res = float(occupancy.resolution)
+
+        # Safety margin: is_free tests 1 - prod(1 - p) < thresh over a k x k window,
+        # i.e. sum(log(1 - p)) > log(1 - thresh). Unknown (-1) counts as p = 0, as there.
+        p = np.clip(probs, 0.0, 100.0) / 100.0
+        log_free = np.log(np.clip(1.0 - p, 1e-9, 1.0))
+        k = int(occupancy.window_size)
+        thresh = float(getattr(occupancy, "thresh", 0.5))
+        outside_margin = convolve2d(log_free, np.ones((k, k)), mode="same") > np.log(1.0 - thresh)
+
+        # Unknown space is only allowed close to the robot (navigator: 0.3 m).
+        height, width = probs.shape
+        ys, xs = np.mgrid[0:height, 0:width]
+        gx, gy = np.asarray(occupancy.state2grid(current_xy)).reshape(-1)[:2].astype(int)
+        dist = np.hypot(xs - gx, ys - gy) * res
+        passable = outside_margin & ((probs >= 0) | (dist <= 0.3))
+
+        # Connected regions (diagonal moves allowed, as in A*); the robot's region is
+        # the one containing a passable cell next to it.
+        regions, _ = label(passable, structure=np.ones((3, 3)))
+        start_regions = np.unique(regions[(dist <= 0.15) & passable])
+        start_regions = start_regions[start_regions > 0]
+        if len(start_regions) == 0:
+            return None
+        return np.isin(regions, start_regions)
+
+    def keep_reachable(self, points, reachable):
+        """Points whose map cell is in `reachable`; if that is None, those outside the
+        safety margin."""
+        if len(points) == 0:
+            return points
+        if reachable is None:
+            return points[[bool(self.occupancy.is_free(p)) for p in points]].reshape(-1, 2)
+        cells = np.array([np.asarray(self.occupancy.state2grid(p)).reshape(-1)[:2] for p in points]).astype(int)
+        height, width = reachable.shape
+        inside = (cells[:, 0] >= 0) & (cells[:, 0] < width) & (cells[:, 1] >= 0) & (cells[:, 1] < height)
+        keep = np.zeros(len(points), dtype=bool)
+        keep[inside] = reachable[cells[inside, 1], cells[inside, 0]]
+        return points[keep]
 
     def filter_frontiers(self, frontier_states, current_xy):
         """Drop frontiers near recently failed goals or too close to the robot."""
@@ -251,16 +314,16 @@ class FrontierExplorer(Node):
         return frontier_states[keep]
 
     def handle_no_frontiers(self):
-        """Out of usable frontiers: clear the blacklist and retry later, unless we
-        have gone give_up_time without reaching a goal."""
+        """No goal to go to: clear the blacklist and retry later. Only give up if
+        give_up_time > 0 and we have had nothing to do for that long."""
         now = self.now_sec()
         if self.waiting_since is None:
             self.waiting_since = now
         give_up = float(self.get_parameter("give_up_time").value)
-        if now - self.waiting_since >= give_up:
+        if give_up > 0 and now - self.waiting_since >= give_up:
             self.finished = True
             self.get_logger().info(
-                f"Finished exploring (no reachable frontier for {give_up:.0f} s).")
+                f"Finished exploring (no reachable goal for {give_up:.0f} s).")
             return
         if self.failed_goals:
             self.get_logger().info(
@@ -275,12 +338,21 @@ class FrontierExplorer(Node):
         now = self.now_sec()
         dt = 0.0 if self.last_retry_tick is None else now - self.last_retry_tick
         self.last_retry_tick = now
-        if not self.started or self.finished or self.current_goal is not None:
+        if not self.started or self.finished:
             return
         if self.paused:
-            # Time stopped for a stop sign or pedestrian doesn't count toward giving up.
+            # Time stopped for a stop sign or pedestrian doesn't count toward giving up
+            # or toward the goal timeout.
             if self.waiting_since is not None:
                 self.waiting_since += dt
+            return
+        if self.current_goal is not None:
+            # A goal that is taking far too long (the robot keeps replanning, or the
+            # navigator never answered) is dropped so exploration keeps going.
+            self.goal_age += dt
+            if self.goal_age >= float(self.get_parameter("goal_timeout").value):
+                self.blacklist_current_goal("Goal not reached in time")
+                self.send_next_goal()
             return
         self.send_next_goal()
 
@@ -292,16 +364,29 @@ class FrontierExplorer(Node):
             return
 
         current_xy = np.array([self.state.x, self.state.y])
+        reachable = self.reachable_mask(current_xy)
 
-        frontier_states = self.explore()
-        frontier_states = self.filter_frontiers(frontier_states, current_xy)
+        def candidates(points):
+            return self.keep_reachable(self.filter_frontiers(points, current_xy), reachable)
+
+        frontier_states = candidates(self.explore())
         kind = "frontier"
 
         if len(frontier_states) == 0:
-            # Everything is mapped: go look at free space the robot hasn't been near.
-            frontier_states = self.filter_frontiers(self.unvisited_free_space(), current_xy)
+            # Everything reachable is mapped: go look at free space the robot hasn't been near.
+            frontier_states = candidates(self.unvisited_free_space())
             kind = "unvisited free space"
             prefer_ahead = False
+
+        if len(frontier_states) == 0 and len(self.visited_points) > 1:
+            # Mapped and visited everywhere, but the reindeer hasn't been found:
+            # forget where we have been and sweep the free space again.
+            self.get_logger().info(
+                "Everything reachable is mapped and visited, but the reindeer hasn't been "
+                "found: starting another sweep of the free space.")
+            self.visited_points = [current_xy]
+            frontier_states = candidates(self.unvisited_free_space())
+            kind = "free space (new sweep)"
 
         if len(frontier_states) == 0:
             self.current_goal = None
@@ -319,6 +404,8 @@ class FrontierExplorer(Node):
         best = int(np.argmin(cost))
         goal_xy = frontier_states[best]
         self.current_goal = goal_xy
+        self.goal_age = 0.0
+        self.waiting_since = None
 
         goal = TurtleBotState()
         goal.x = float(goal_xy[0])
